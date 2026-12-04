@@ -1,0 +1,76 @@
+package server
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"time"
+)
+
+const minJWTSecretBytes = 32
+
+var (
+	ErrMissingEnv     = errors.New("missing required environment variable")
+	ErrWeakJWTSecret  = fmt.Errorf("JWT_SECRET must be at least %d bytes", minJWTSecretBytes)
+	ErrInvalidEnvTime = errors.New("invalid duration in environment variable")
+)
+
+const AppEnvProduction = "production"
+
+type Config struct {
+	Port            string
+	AppEnv          string
+	DatabaseURL     string
+	JWTSecret       string
+	JWTIssuer       string
+	AccessTokenTTL  time.Duration
+	RefreshTokenTTL time.Duration
+}
+
+// LoadConfig reads the configuration from environment variables.
+func LoadConfig() (Config, error) {
+	accessTokenTTL, err := durationEnv("ACCESS_TOKEN_TTL", 15*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	refreshTokenTTL, err := durationEnv("REFRESH_TOKEN_TTL", 7*24*time.Hour)
+	if err != nil {
+		return Config{}, err
+	}
+
+	cfg := Config{
+		Port:            stringEnv("PORT", "8080"),
+		AppEnv:          stringEnv("APP_ENV", "development"),
+		DatabaseURL:     os.Getenv("DATABASE_URL"),
+		JWTSecret:       os.Getenv("JWT_SECRET"),
+		JWTIssuer:       stringEnv("JWT_ISSUER", "{{.Name}}"),
+		AccessTokenTTL:  accessTokenTTL,
+		RefreshTokenTTL: refreshTokenTTL,
+	}
+	if cfg.DatabaseURL == "" {
+		return Config{}, fmt.Errorf("%w: DATABASE_URL", ErrMissingEnv)
+	}
+	if len(cfg.JWTSecret) < minJWTSecretBytes {
+		return Config{}, ErrWeakJWTSecret
+	}
+	return cfg, nil
+}
+
+func stringEnv(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func durationEnv(key string, fallback time.Duration) (time.Duration, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("%w: %s=%q", ErrInvalidEnvTime, key, v)
+	}
+	return d, nil
+}

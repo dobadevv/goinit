@@ -1,0 +1,8 @@
+package middleware
+
+//go:generate go tool mockgen -source=dependencies.go -destination=mock/mock_dependencies.go -package=mock
+
+// TokenVerifier validates an access token and returns its subject. Satisfied by *jwt.Manager.
+type TokenVerifier interface {
+	Verify(token string) (subject string, err error)
+}

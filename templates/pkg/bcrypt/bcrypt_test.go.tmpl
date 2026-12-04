@@ -1,0 +1,21 @@
+package bcrypt
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	gobcrypt "golang.org/x/crypto/bcrypt"
+)
+
+func TestHasher_HashThenCompare(t *testing.T) {
+	t.Parallel()
+	h := NewHasher(HasherDeps{Cost: gobcrypt.MinCost})
+
+	hashed, err := h.Hash("s3cretpass")
+	require.NoError(t, err)
+
+	assert.NotEqual(t, "s3cretpass", hashed)
+	assert.NoError(t, h.Compare(hashed, "s3cretpass"))
+	assert.Error(t, h.Compare(hashed, "wrong-pass"))
+}

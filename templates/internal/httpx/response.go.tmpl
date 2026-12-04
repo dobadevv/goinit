@@ -1,0 +1,45 @@
+// Package httpx holds the JSON request decoding and response writing shared by
+// handlers and middleware.
+package httpx
+
+import (
+	"encoding/json"
+	"log/slog"
+	"net/http"
+
+	"{{.Module}}/internal/exception"
+	"{{.Module}}/internal/model"
+)
+
+// RequestIDHeader is set on every response by the RequestID middleware.
+const RequestIDHeader = "X-Request-ID"
+
+// WriteSuccess writes data wrapped in a success envelope.
+func WriteSuccess(w http.ResponseWriter, status int, data any) {
+	writeJSON(w, status, model.Response{Success: true, Data: data})
+}
+
+// WriteError writes err as a failure envelope. The underlying cause is logged
+// server-side and never sent to the client.
+func WriteError(w http.ResponseWriter, r *http.Request, err error) {
+	e := exception.From(err)
+	if cause := e.Unwrap(); cause != nil {
+		slog.ErrorContext(r.Context(), "request failed",
+			"code", e.Code,
+			"error", cause,
+			"request_id", w.Header().Get(RequestIDHeader),
+		)
+	}
+	writeJSON(w, e.Status, model.Response{
+		Success: false,
+		Error:   &model.Error{Code: e.Code, Message: e.Message, Details: e.Details},
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload model.Response) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(payload); err != nil {
+		slog.Error("write JSON response", "error", err)
+	}
+}

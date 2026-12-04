@@ -1,0 +1,18 @@
+package middleware
+
+import (
+	"net/http"
+
+	"github.com/google/uuid"
+
+	"{{.Module}}/internal/httpx"
+)
+
+// RequestID tags every request with a fresh ID, echoed in the response header.
+// shortcut: ignores any incoming X-Request-ID; trust it here if a proxy in front sets one.
+func RequestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(httpx.RequestIDHeader, uuid.NewString())
+		next.ServeHTTP(w, r)
+	})
+}

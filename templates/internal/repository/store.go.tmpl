@@ -1,0 +1,43 @@
+package repository
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type StoreDeps struct {
+	Pool *pgxpool.Pool
+}
+
+// Store embeds the sqlc Queries and adds operations that need a transaction.
+type Store struct {
+	*Queries
+	pool *pgxpool.Pool
+}
+
+func NewStore(d StoreDeps) *Store {
+	return &Store{Queries: New(d.Pool), pool: d.Pool}
+}
+
+// withTx runs fn inside a transaction, committing on success and rolling back on any error.
+func (s *Store) withTx(ctx context.Context, fn func(*Queries) error) error {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return fmt.Errorf("begin transaction: %w", err)
+	}
+
+	if err := fn(s.WithTx(tx)); err != nil {
+		if rollbackErr := tx.Rollback(ctx); rollbackErr != nil {
+			return fmt.Errorf("%w (rollback: %w)", err, rollbackErr)
+		}
+		return err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit transaction: %w", err)
+	}
+	return nil
+}

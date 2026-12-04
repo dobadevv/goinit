@@ -1,0 +1,45 @@
+package handler
+
+import (
+	"net/http"
+
+	"{{.Module}}/internal/exception"
+	"{{.Module}}/internal/httpx"
+	"{{.Module}}/internal/middleware"
+)
+
+type UserHandlerDeps struct {
+	Service UserService
+}
+
+type UserHandler struct {
+	service UserService
+}
+
+func NewUserHandler(d UserHandlerDeps) *UserHandler {
+	return &UserHandler{service: d.Service}
+}
+
+// Me godoc
+//
+//	@Summary	Get the authenticated user
+//	@Tags		users
+//	@Produce	json
+//	@Security	BearerAuth
+//	@Success	200	{object}	model.Response{data=model.User}
+//	@Failure	401	{object}	model.Response
+//	@Failure	404	{object}	model.Response
+//	@Router		/me [get]
+func (h *UserHandler) Me(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, r, exception.ErrUnauthorized)
+		return
+	}
+	user, err := h.service.GetByID(r.Context(), userID)
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	httpx.WriteSuccess(w, http.StatusOK, user)
+}

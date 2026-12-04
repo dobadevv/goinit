@@ -1,0 +1,217 @@
+package handler
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"go.uber.org/mock/gomock"
+
+	"{{.Module}}/internal/dto"
+	"{{.Module}}/internal/exception"
+	"{{.Module}}/internal/handler/mock"
+	"{{.Module}}/internal/model"
+	"{{.Module}}/internal/validation"
+)
+
+var (
+	testUser = model.User{
+		ID:        uuid.MustParse("6f1c1f4e-0000-4000-8000-000000000001"),
+		Email:     "alice@example.com",
+		CreatedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+	}
+	testTokens = model.Tokens{AccessToken: "access", RefreshToken: "refresh", TokenType: "Bearer", ExpiresIn: 900}
+)
+
+const (
+	userJSON           = `{"success":true,"data":{"id":"6f1c1f4e-0000-4000-8000-000000000001","email":"alice@example.com","created_at":"2026-01-02T03:04:05Z"}}`
+	tokensJSON         = `{"success":true,"data":{"access_token":"access","refresh_token":"refresh","token_type":"Bearer","expires_in":900}}`
+	invalidBodyJSON    = `{"success":false,"error":{"code":"INVALID_REQUEST_BODY","message":"invalid request body"}}`
+	refreshMissingJSON = `{"success":false,"error":{"code":"VALIDATION_FAILED","message":"validation failed","details":{"refresh_token":"is required"}}}`
+)
+
+// authCase drives one request through an AuthHandler route. A nil setup means
+// the service must not be called at all.
+type authCase struct {
+	name       string
+	body       string
+	setup      func(s *mock.MockAuthService)
+	wantStatus int
+	wantBody   string
+}
+
+func runAuthCases(t *testing.T, cases []authCase, route func(*AuthHandler) http.HandlerFunc) {
+	t.Helper()
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			service := mock.NewMockAuthService(gomock.NewController(t))
+			if tt.setup != nil {
+				tt.setup(service)
+			}
+			h := NewAuthHandler(AuthHandlerDeps{Service: service, Validator: validation.New()})
+			rec := httptest.NewRecorder()
+
+			route(h)(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tt.body)))
+
+			assert.Equal(t, tt.wantStatus, rec.Code)
+			if tt.wantBody == "" {
+				assert.Empty(t, rec.Body.String())
+				return
+			}
+			assert.JSONEq(t, tt.wantBody, rec.Body.String())
+		})
+	}
+}
+
+func TestAuthHandler_Register(t *testing.T) {
+	t.Parallel()
+	valid := dto.RegisterRequest{Email: "alice@example.com", Password: "s3cretpass"}
+
+	runAuthCases(t, []authCase{
+		{
+			name: "valid request creates the user",
+			body: `{"email":"alice@example.com","password":"s3cretpass"}`,
+			setup: func(s *mock.MockAuthService) {
+				s.EXPECT().Register(gomock.Any(), valid).Return(testUser, nil)
+			},
+			wantStatus: http.StatusCreated,
+			wantBody:   userJSON,
+		},
+		{
+			name:       "malformed json is a bad request",
+			body:       `{"email":`,
+			wantStatus: http.StatusBadRequest,
+			wantBody:   invalidBodyJSON,
+		},
+		{
+			name:       "unknown fields are rejected",
+			body:       `{"email":"alice@example.com","password":"s3cretpass","role":"admin"}`,
+			wantStatus: http.StatusBadRequest,
+			wantBody:   invalidBodyJSON,
+		},
+		{
+			name:       "invalid fields are reported per field",
+			body:       `{"email":"nope","password":"short"}`,
+			wantStatus: http.StatusBadRequest,
+			wantBody: `{"success":false,"error":{"code":"VALIDATION_FAILED","message":"validation failed",` +
+				`"details":{"email":"must be a valid email address","password":"must be at least 8 characters"}}}`,
+		},
+		{
+			name: "taken email is a conflict",
+			body: `{"email":"alice@example.com","password":"s3cretpass"}`,
+			setup: func(s *mock.MockAuthService) {
+				s.EXPECT().Register(gomock.Any(), valid).Return(model.User{}, exception.ErrEmailTaken)
+			},
+			wantStatus: http.StatusConflict,
+			wantBody:   `{"success":false,"error":{"code":"EMAIL_TAKEN","message":"email already registered"}}`,
+		},
+	}, func(h *AuthHandler) http.HandlerFunc { return h.Register })
+}
+
+func TestAuthHandler_Login(t *testing.T) {
+	t.Parallel()
+	valid := dto.LoginRequest{Email: "alice@example.com", Password: "s3cretpass"}
+
+	runAuthCases(t, []authCase{
+		{
+			name: "valid credentials return tokens",
+			body: `{"email":"alice@example.com","password":"s3cretpass"}`,
+			setup: func(s *mock.MockAuthService) {
+				s.EXPECT().Login(gomock.Any(), valid).Return(testTokens, nil)
+			},
+			wantStatus: http.StatusOK,
+			wantBody:   tokensJSON,
+		},
+		{
+			name:       "missing password is a validation error",
+			body:       `{"email":"alice@example.com"}`,
+			wantStatus: http.StatusBadRequest,
+			wantBody:   `{"success":false,"error":{"code":"VALIDATION_FAILED","message":"validation failed","details":{"password":"is required"}}}`,
+		},
+		{
+			name: "invalid credentials are unauthorized",
+			body: `{"email":"alice@example.com","password":"s3cretpass"}`,
+			setup: func(s *mock.MockAuthService) {
+				s.EXPECT().Login(gomock.Any(), valid).Return(model.Tokens{}, exception.ErrInvalidCredentials)
+			},
+			wantStatus: http.StatusUnauthorized,
+			wantBody:   `{"success":false,"error":{"code":"INVALID_CREDENTIALS","message":"invalid email or password"}}`,
+		},
+		{
+			name: "unexpected errors are hidden behind a 500",
+			body: `{"email":"alice@example.com","password":"s3cretpass"}`,
+			setup: func(s *mock.MockAuthService) {
+				s.EXPECT().Login(gomock.Any(), valid).Return(model.Tokens{}, assert.AnError)
+			},
+			wantStatus: http.StatusInternalServerError,
+			wantBody:   `{"success":false,"error":{"code":"INTERNAL_ERROR","message":"internal server error"}}`,
+		},
+	}, func(h *AuthHandler) http.HandlerFunc { return h.Login })
+}
+
+func TestAuthHandler_Refresh(t *testing.T) {
+	t.Parallel()
+
+	runAuthCases(t, []authCase{
+		{
+			name: "valid refresh token returns a new pair",
+			body: `{"refresh_token":"refresh"}`,
+			setup: func(s *mock.MockAuthService) {
+				s.EXPECT().Refresh(gomock.Any(), dto.RefreshRequest{RefreshToken: "refresh"}).Return(testTokens, nil)
+			},
+			wantStatus: http.StatusOK,
+			wantBody:   tokensJSON,
+		},
+		{
+			name:       "missing refresh token is a validation error",
+			body:       `{}`,
+			wantStatus: http.StatusBadRequest,
+			wantBody:   refreshMissingJSON,
+		},
+		{
+			name: "rejected refresh token is unauthorized",
+			body: `{"refresh_token":"reused"}`,
+			setup: func(s *mock.MockAuthService) {
+				s.EXPECT().Refresh(gomock.Any(), dto.RefreshRequest{RefreshToken: "reused"}).
+					Return(model.Tokens{}, exception.ErrInvalidRefreshToken)
+			},
+			wantStatus: http.StatusUnauthorized,
+			wantBody:   `{"success":false,"error":{"code":"INVALID_REFRESH_TOKEN","message":"invalid refresh token"}}`,
+		},
+	}, func(h *AuthHandler) http.HandlerFunc { return h.Refresh })
+}
+
+func TestAuthHandler_Logout(t *testing.T) {
+	t.Parallel()
+
+	runAuthCases(t, []authCase{
+		{
+			name: "revoking returns no content",
+			body: `{"refresh_token":"refresh"}`,
+			setup: func(s *mock.MockAuthService) {
+				s.EXPECT().Logout(gomock.Any(), dto.LogoutRequest{RefreshToken: "refresh"}).Return(nil)
+			},
+			wantStatus: http.StatusNoContent,
+		},
+		{
+			name:       "missing refresh token is a validation error",
+			body:       `{}`,
+			wantStatus: http.StatusBadRequest,
+			wantBody:   refreshMissingJSON,
+		},
+		{
+			name: "service failure is a 500",
+			body: `{"refresh_token":"refresh"}`,
+			setup: func(s *mock.MockAuthService) {
+				s.EXPECT().Logout(gomock.Any(), dto.LogoutRequest{RefreshToken: "refresh"}).Return(assert.AnError)
+			},
+			wantStatus: http.StatusInternalServerError,
+			wantBody:   `{"success":false,"error":{"code":"INTERNAL_ERROR","message":"internal server error"}}`,
+		},
+	}, func(h *AuthHandler) http.HandlerFunc { return h.Logout })
+}

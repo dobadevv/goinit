@@ -1,0 +1,43 @@
+package handler
+
+import (
+	"context"
+	"net/http"
+	"time"
+
+	"{{.Module}}/internal/exception"
+	"{{.Module}}/internal/httpx"
+	"{{.Module}}/internal/model"
+)
+
+const healthCheckTimeout = 2 * time.Second
+
+type HealthHandlerDeps struct {
+	Database DatabasePinger
+}
+
+type HealthHandler struct {
+	database DatabasePinger
+}
+
+func NewHealthHandler(d HealthHandlerDeps) *HealthHandler {
+	return &HealthHandler{database: d.Database}
+}
+
+// Check godoc
+//
+//	@Summary	Health check, including database connectivity
+//	@Tags		health
+//	@Produce	json
+//	@Success	200	{object}	model.Response{data=model.Health}
+//	@Failure	503	{object}	model.Response
+//	@Router		/healthz [get]
+func (h *HealthHandler) Check(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), healthCheckTimeout)
+	defer cancel()
+	if err := h.database.Ping(ctx); err != nil {
+		httpx.WriteError(w, r, exception.ErrServiceUnavailable.Wrap(err))
+		return
+	}
+	httpx.WriteSuccess(w, http.StatusOK, model.Health{Status: "ok"})
+}

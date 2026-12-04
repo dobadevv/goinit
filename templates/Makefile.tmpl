@@ -1,0 +1,56 @@
+MIGRATIONS_DIR := db/migrations
+
+# Export .env to every recipe when it exists.
+ifneq (,$(wildcard .env))
+include .env
+export
+endif
+
+.PHONY: run build test cover vet generate sqlc mock swagger up down logs migrate-create migrate-up migrate-down migrate-status
+
+run:
+	go run ./cmd/api
+
+build:
+	go build -o bin/api ./cmd/api
+
+test:
+	go test -race ./...
+
+cover:
+	go test -coverprofile=coverage.out ./... && go tool cover -func=coverage.out
+
+vet:
+	go vet ./...
+
+generate: sqlc mock swagger
+
+sqlc:
+	sqlc generate
+
+mock:
+	go generate ./...
+
+swagger:
+	go tool swag init -g cmd/api/main.go -o docs --outputTypes go,json,yaml
+
+up:
+	docker compose up -d --build
+
+down:
+	docker compose down
+
+logs:
+	docker compose logs -f api
+
+migrate-create:
+	goose -dir $(MIGRATIONS_DIR) create $(name) sql
+
+migrate-up:
+	goose -dir $(MIGRATIONS_DIR) postgres "$(DATABASE_URL)" up
+
+migrate-down:
+	goose -dir $(MIGRATIONS_DIR) postgres "$(DATABASE_URL)" down
+
+migrate-status:
+	goose -dir $(MIGRATIONS_DIR) postgres "$(DATABASE_URL)" status

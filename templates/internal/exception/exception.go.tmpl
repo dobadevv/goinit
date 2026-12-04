@@ -1,0 +1,49 @@
+package exception
+
+import "errors"
+
+// Exception is an application error that knows the HTTP status and
+// machine-readable code it is reported with.
+type Exception struct {
+	Code    string
+	Status  int
+	Message string
+	// Details carries client-facing specifics, such as per-field validation messages.
+	Details any
+	// cause is the underlying failure, logged server-side and never rendered to the client.
+	cause error
+}
+
+func (e *Exception) Error() string { return e.Message }
+
+func (e *Exception) Unwrap() error { return e.cause }
+
+// Is matches by Code so errors.Is keeps working against the package-level
+// values after Wrap or WithDetails has produced a copy.
+func (e *Exception) Is(target error) bool {
+	var t *Exception
+	return errors.As(target, &t) && t.Code == e.Code
+}
+
+// Wrap returns a copy of e carrying err as the server-side cause.
+func (e *Exception) Wrap(err error) *Exception {
+	c := *e
+	c.cause = err
+	return &c
+}
+
+// WithDetails returns a copy of e carrying client-facing details.
+func (e *Exception) WithDetails(details any) *Exception {
+	c := *e
+	c.Details = details
+	return &c
+}
+
+// From converts any error into an *Exception, treating unknown errors as internal.
+func From(err error) *Exception {
+	var e *Exception
+	if errors.As(err, &e) {
+		return e
+	}
+	return ErrInternal.Wrap(err)
+}

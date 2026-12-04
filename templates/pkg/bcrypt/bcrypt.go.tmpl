@@ -1,0 +1,37 @@
+// Package bcrypt hashes and verifies passwords.
+package bcrypt
+
+import (
+	"fmt"
+
+	gobcrypt "golang.org/x/crypto/bcrypt"
+)
+
+// DefaultCost is re-exported so callers need not import golang.org/x/crypto/bcrypt,
+// whose package name collides with this one.
+const DefaultCost = gobcrypt.DefaultCost
+
+type HasherDeps struct {
+	Cost int
+}
+
+type Hasher struct {
+	cost int
+}
+
+func NewHasher(d HasherDeps) *Hasher {
+	return &Hasher{cost: d.Cost}
+}
+
+func (h *Hasher) Hash(password string) (string, error) {
+	hashed, err := gobcrypt.GenerateFromPassword([]byte(password), h.cost)
+	if err != nil {
+		return "", fmt.Errorf("hash password: %w", err)
+	}
+	return string(hashed), nil
+}
+
+// Compare returns nil only when password matches hashed.
+func (h *Hasher) Compare(hashed, password string) error {
+	return gobcrypt.CompareHashAndPassword([]byte(hashed), []byte(password))
+}

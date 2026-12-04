@@ -1,0 +1,33 @@
+package server
+
+import (
+	"net/http"
+
+	httpSwagger "github.com/swaggo/http-swagger/v2"
+
+	_ "{{.Module}}/docs" // registers the generated OpenAPI spec
+	"{{.Module}}/internal/handler"
+)
+
+type routes struct {
+	auth         *handler.AuthHandler
+	user         *handler.UserHandler
+	health       *handler.HealthHandler
+	authenticate func(http.Handler) http.Handler
+	swaggerUI    bool
+}
+
+func registerRoutes(mux *http.ServeMux, r routes) {
+	mux.HandleFunc("GET /healthz", r.health.Check)
+
+	mux.HandleFunc("POST /auth/register", r.auth.Register)
+	mux.HandleFunc("POST /auth/login", r.auth.Login)
+	mux.HandleFunc("POST /auth/refresh", r.auth.Refresh)
+	mux.HandleFunc("POST /auth/logout", r.auth.Logout)
+
+	mux.Handle("GET /me", r.authenticate(http.HandlerFunc(r.user.Me)))
+
+	if r.swaggerUI {
+		mux.Handle("GET /swagger/", httpSwagger.WrapHandler)
+	}
+}

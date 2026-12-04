@@ -1,0 +1,68 @@
+package validation
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
+
+	"github.com/go-playground/validator/v10"
+
+	"{{.Module}}/internal/exception"
+)
+
+// Validator validates request structs and reports failures keyed by JSON field name.
+type Validator struct {
+	validate *validator.Validate
+}
+
+func New() *Validator {
+	v := validator.New(validator.WithRequiredStructEnabled())
+	v.RegisterTagNameFunc(jsonFieldName)
+	return &Validator{validate: v}
+}
+
+// Struct returns exception.ErrValidation with per-field messages when s is invalid.
+func (v *Validator) Struct(s any) error {
+	err := v.validate.Struct(s)
+	if err == nil {
+		return nil
+	}
+
+	var fieldErrors validator.ValidationErrors
+	if !errors.As(err, &fieldErrors) {
+		return exception.ErrInternal.Wrap(err)
+	}
+
+	details := make(map[string]string, len(fieldErrors))
+	for _, fe := range fieldErrors {
+		details[fe.Field()] = message(fe)
+	}
+	return exception.ErrValidation.WithDetails(details)
+}
+
+func jsonFieldName(field reflect.StructField) string {
+	name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+	if name == "-" {
+		return ""
+	}
+	if name == "" {
+		return field.Name
+	}
+	return name
+}
+
+func message(fe validator.FieldError) string {
+	switch fe.Tag() {
+	case "required":
+		return "is required"
+	case "email":
+		return "must be a valid email address"
+	case "min":
+		return fmt.Sprintf("must be at least %s characters", fe.Param())
+	case "max":
+		return fmt.Sprintf("must be at most %s characters", fe.Param())
+	default:
+		return "is invalid"
+	}
+}

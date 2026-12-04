@@ -1,0 +1,294 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+
+	"{{.Module}}/internal/dto"
+	"{{.Module}}/internal/exception"
+	"{{.Module}}/internal/model"
+	"{{.Module}}/internal/repository"
+	"{{.Module}}/internal/service/mock"
+)
+
+const (
+	testAccessTTL  = 15 * time.Minute
+	testRefreshTTL = 24 * time.Hour
+)
+
+var (
+	errFake  = errors.New("fake failure")
+	testUser = repository.User{
+		ID:           uuid.MustParse("6f1c1f4e-0000-4000-8000-000000000001"),
+		Email:        "alice@example.com",
+		PasswordHash: "hashed-password",
+		CreatedAt:    time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+	}
+	testAccessToken = "access-token"
+)
+
+type authMocks struct {
+	users         *mock.MockUserRepository
+	refreshTokens *mock.MockRefreshTokenRepository
+	tokens        *mock.MockTokenIssuer
+	hasher        *mock.MockPasswordHasher
+}
+
+func newAuthService(t *testing.T) (*AuthService, authMocks) {
+	t.Helper()
+	ctrl := gomock.NewController(t)
+	m := authMocks{
+		users:         mock.NewMockUserRepository(ctrl),
+		refreshTokens: mock.NewMockRefreshTokenRepository(ctrl),
+		tokens:        mock.NewMockTokenIssuer(ctrl),
+		hasher:        mock.NewMockPasswordHasher(ctrl),
+	}
+	s := NewAuthService(AuthServiceDeps{
+		Users:           m.users,
+		RefreshTokens:   m.refreshTokens,
+		Tokens:          m.tokens,
+		Hasher:          m.hasher,
+		AccessTokenTTL:  testAccessTTL,
+		RefreshTokenTTL: testRefreshTTL,
+	})
+	return s, m
+}
+
+func TestAuthService_Register(t *testing.T) {
+	t.Parallel()
+
+	wantCreate := repository.CreateUserParams{Email: "alice@example.com", PasswordHash: "hashed-password"}
+
+	tests := []struct {
+		name    string
+		setup   func(m authMocks)
+		want    model.User
+		wantErr error
+	}{
+		{
+			name: "creates user with normalized email and hashed password",
+			setup: func(m authMocks) {
+				m.hasher.EXPECT().Hash("s3cretpass").Return("hashed-password", nil)
+				m.users.EXPECT().CreateUser(gomock.Any(), wantCreate).Return(testUser, nil)
+			},
+			want: model.User{ID: testUser.ID, Email: testUser.Email, CreatedAt: testUser.CreatedAt},
+		},
+		{
+			name: "duplicate email is a conflict",
+			setup: func(m authMocks) {
+				m.hasher.EXPECT().Hash("s3cretpass").Return("hashed-password", nil)
+				m.users.EXPECT().CreateUser(gomock.Any(), wantCreate).Return(repository.User{}, &pgconn.PgError{Code: "23505"})
+			},
+			wantErr: exception.ErrEmailTaken,
+		},
+		{
+			name: "repository failure is internal",
+			setup: func(m authMocks) {
+				m.hasher.EXPECT().Hash("s3cretpass").Return("hashed-password", nil)
+				m.users.EXPECT().CreateUser(gomock.Any(), wantCreate).Return(repository.User{}, errFake)
+			},
+			wantErr: exception.ErrInternal,
+		},
+		{
+			name: "hasher failure is internal and nothing is stored",
+			setup: func(m authMocks) {
+				m.hasher.EXPECT().Hash("s3cretpass").Return("", errFake)
+			},
+			wantErr: exception.ErrInternal,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s, m := newAuthService(t)
+			tt.setup(m)
+
+			got, err := s.Register(context.Background(), dto.RegisterRequest{
+				Email:    "  Alice@Example.com ",
+				Password: "s3cretpass",
+			})
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestAuthService_Login_ValidCredentials_StoresOnlyRefreshTokenHash(t *testing.T) {
+	t.Parallel()
+	s, m := newAuthService(t)
+	var stored repository.CreateRefreshTokenParams
+	m.users.EXPECT().GetUserByEmail(gomock.Any(), "alice@example.com").Return(testUser, nil)
+	m.hasher.EXPECT().Compare("hashed-password", "s3cretpass").Return(nil)
+	m.refreshTokens.EXPECT().CreateRefreshToken(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, arg repository.CreateRefreshTokenParams) error {
+			stored = arg
+			return nil
+		})
+	m.tokens.EXPECT().Issue(testUser.ID.String()).Return(testAccessToken, nil)
+
+	got, err := s.Login(context.Background(), dto.LoginRequest{Email: "ALICE@example.com", Password: "s3cretpass"})
+
+	require.NoError(t, err)
+	assert.Equal(t, testAccessToken, got.AccessToken)
+	assert.Equal(t, "Bearer", got.TokenType)
+	assert.Equal(t, int(testAccessTTL.Seconds()), got.ExpiresIn)
+	assert.Equal(t, testUser.ID, stored.UserID)
+	assert.Equal(t, hashRefreshToken(got.RefreshToken), stored.TokenHash)
+	assert.NotEqual(t, got.RefreshToken, stored.TokenHash)
+	assert.WithinDuration(t, time.Now().Add(testRefreshTTL), stored.ExpiresAt, time.Minute)
+}
+
+func TestAuthService_Login_Failures(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		setup   func(m authMocks)
+		wantErr error
+	}{
+		{
+			name: "wrong password is rejected",
+			setup: func(m authMocks) {
+				m.users.EXPECT().GetUserByEmail(gomock.Any(), "alice@example.com").Return(testUser, nil)
+				m.hasher.EXPECT().Compare("hashed-password", "s3cretpass").Return(errFake)
+			},
+			wantErr: exception.ErrInvalidCredentials,
+		},
+		{
+			name: "unknown email still runs a password comparison and is rejected the same way",
+			setup: func(m authMocks) {
+				m.users.EXPECT().GetUserByEmail(gomock.Any(), "alice@example.com").Return(repository.User{}, pgx.ErrNoRows)
+				m.hasher.EXPECT().Compare(dummyPasswordHash, "s3cretpass").Return(errFake)
+			},
+			wantErr: exception.ErrInvalidCredentials,
+		},
+		{
+			name: "user lookup failure is internal",
+			setup: func(m authMocks) {
+				m.users.EXPECT().GetUserByEmail(gomock.Any(), "alice@example.com").Return(repository.User{}, errFake)
+			},
+			wantErr: exception.ErrInternal,
+		},
+		{
+			name: "storing refresh token failure is internal",
+			setup: func(m authMocks) {
+				m.users.EXPECT().GetUserByEmail(gomock.Any(), "alice@example.com").Return(testUser, nil)
+				m.hasher.EXPECT().Compare("hashed-password", "s3cretpass").Return(nil)
+				m.refreshTokens.EXPECT().CreateRefreshToken(gomock.Any(), gomock.Any()).Return(errFake)
+			},
+			wantErr: exception.ErrInternal,
+		},
+		{
+			name: "access token failure is internal",
+			setup: func(m authMocks) {
+				m.users.EXPECT().GetUserByEmail(gomock.Any(), "alice@example.com").Return(testUser, nil)
+				m.hasher.EXPECT().Compare("hashed-password", "s3cretpass").Return(nil)
+				m.refreshTokens.EXPECT().CreateRefreshToken(gomock.Any(), gomock.Any()).Return(nil)
+				m.tokens.EXPECT().Issue(testUser.ID.String()).Return("", errFake)
+			},
+			wantErr: exception.ErrInternal,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s, m := newAuthService(t)
+			tt.setup(m)
+
+			_, err := s.Login(context.Background(), dto.LoginRequest{Email: "alice@example.com", Password: "s3cretpass"})
+
+			require.ErrorIs(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestAuthService_Refresh_ValidToken_RotatesIt(t *testing.T) {
+	t.Parallel()
+	s, m := newAuthService(t)
+	var rotated repository.RotateRefreshTokenParams
+	m.refreshTokens.EXPECT().RotateRefreshToken(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, arg repository.RotateRefreshTokenParams) (uuid.UUID, error) {
+			rotated = arg
+			return testUser.ID, nil
+		})
+	m.tokens.EXPECT().Issue(testUser.ID.String()).Return(testAccessToken, nil)
+
+	got, err := s.Refresh(context.Background(), dto.RefreshRequest{RefreshToken: "old-token"})
+
+	require.NoError(t, err)
+	assert.Equal(t, testAccessToken, got.AccessToken)
+	assert.Equal(t, hashRefreshToken("old-token"), rotated.OldTokenHash)
+	assert.Equal(t, hashRefreshToken(got.RefreshToken), rotated.NewTokenHash)
+	assert.NotEqual(t, "old-token", got.RefreshToken)
+	assert.WithinDuration(t, time.Now().Add(testRefreshTTL), rotated.NewExpiresAt, time.Minute)
+}
+
+func TestAuthService_Refresh_Failures(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		rotateErr error
+		wantErr   error
+	}{
+		{name: "unknown, expired or revoked token is rejected", rotateErr: pgx.ErrNoRows, wantErr: exception.ErrInvalidRefreshToken},
+		{name: "repository failure is internal", rotateErr: errFake, wantErr: exception.ErrInternal},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s, m := newAuthService(t)
+			m.refreshTokens.EXPECT().RotateRefreshToken(gomock.Any(), gomock.Any()).Return(uuid.Nil, tt.rotateErr)
+
+			_, err := s.Refresh(context.Background(), dto.RefreshRequest{RefreshToken: "old-token"})
+
+			require.ErrorIs(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestAuthService_Logout(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		revokeErr error
+		wantErr   error
+	}{
+		{name: "revokes the token by hash"},
+		{name: "repository failure is internal", revokeErr: errFake, wantErr: exception.ErrInternal},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s, m := newAuthService(t)
+			m.refreshTokens.EXPECT().RevokeRefreshToken(gomock.Any(), hashRefreshToken("some-token")).Return(tt.revokeErr)
+
+			err := s.Logout(context.Background(), dto.LogoutRequest{RefreshToken: "some-token"})
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}

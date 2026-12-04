@@ -1,0 +1,141 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"{{.Module}}/internal/dto"
+	"{{.Module}}/internal/exception"
+	"{{.Module}}/internal/model"
+	"{{.Module}}/internal/repository"
+)
+
+const tokenType = "Bearer"
+
+// dummyPasswordHash is compared against when the email is unknown, so login takes
+// about as long as for a real user and does not reveal which emails exist.
+// It is a cost-10 hash (bcrypt.DefaultCost); regenerate it if the server's cost changes.
+const dummyPasswordHash = "$2a$10$WK3bwCLXZ0OyjPoXzD2R4OHrpe8mDKCgZeRGF2WRriCI9koYkWyvu"
+
+type AuthServiceDeps struct {
+	Users           UserRepository
+	RefreshTokens   RefreshTokenRepository
+	Tokens          TokenIssuer
+	Hasher          PasswordHasher
+	AccessTokenTTL  time.Duration
+	RefreshTokenTTL time.Duration
+}
+
+// AuthService owns registration, credential checks and the token lifecycle.
+type AuthService struct {
+	users           UserRepository
+	refreshTokens   RefreshTokenRepository
+	tokens          TokenIssuer
+	hasher          PasswordHasher
+	accessTokenTTL  time.Duration
+	refreshTokenTTL time.Duration
+}
+
+func NewAuthService(d AuthServiceDeps) *AuthService {
+	return &AuthService{
+		users:           d.Users,
+		refreshTokens:   d.RefreshTokens,
+		tokens:          d.Tokens,
+		hasher:          d.Hasher,
+		accessTokenTTL:  d.AccessTokenTTL,
+		refreshTokenTTL: d.RefreshTokenTTL,
+	}
+}
+
+func (s *AuthService) Register(ctx context.Context, req dto.RegisterRequest) (model.User, error) {
+	passwordHash, err := s.hasher.Hash(req.Password)
+	if err != nil {
+		return model.User{}, exception.ErrInternal.Wrap(err)
+	}
+
+	user, err := s.users.CreateUser(ctx, repository.CreateUserParams{
+		Email:        normalizeEmail(req.Email),
+		PasswordHash: passwordHash,
+	})
+	if repository.IsUniqueViolation(err) {
+		return model.User{}, exception.ErrEmailTaken
+	}
+	if err != nil {
+		return model.User{}, exception.ErrInternal.Wrap(fmt.Errorf("create user: %w", err))
+	}
+	return toUserResponse(user), nil
+}
+
+func (s *AuthService) Login(ctx context.Context, req dto.LoginRequest) (model.Tokens, error) {
+	user, err := s.users.GetUserByEmail(ctx, normalizeEmail(req.Email))
+	if errors.Is(err, pgx.ErrNoRows) {
+		_ = s.hasher.Compare(dummyPasswordHash, req.Password)
+		return model.Tokens{}, exception.ErrInvalidCredentials
+	}
+	if err != nil {
+		return model.Tokens{}, exception.ErrInternal.Wrap(fmt.Errorf("get user by email: %w", err))
+	}
+
+	if err := s.hasher.Compare(user.PasswordHash, req.Password); err != nil {
+		return model.Tokens{}, exception.ErrInvalidCredentials
+	}
+
+	refreshToken, refreshTokenHash := newRefreshToken()
+	err = s.refreshTokens.CreateRefreshToken(ctx, repository.CreateRefreshTokenParams{
+		UserID:    user.ID,
+		TokenHash: refreshTokenHash,
+		ExpiresAt: time.Now().Add(s.refreshTokenTTL),
+	})
+	if err != nil {
+		return model.Tokens{}, exception.ErrInternal.Wrap(fmt.Errorf("create refresh token: %w", err))
+	}
+	return s.tokenResponse(user.ID, refreshToken)
+}
+
+// Refresh exchanges a refresh token for a new token pair; the old refresh token stops working.
+func (s *AuthService) Refresh(ctx context.Context, req dto.RefreshRequest) (model.Tokens, error) {
+	refreshToken, refreshTokenHash := newRefreshToken()
+	userID, err := s.refreshTokens.RotateRefreshToken(ctx, repository.RotateRefreshTokenParams{
+		OldTokenHash: hashRefreshToken(req.RefreshToken),
+		NewTokenHash: refreshTokenHash,
+		NewExpiresAt: time.Now().Add(s.refreshTokenTTL),
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.Tokens{}, exception.ErrInvalidRefreshToken
+	}
+	if err != nil {
+		return model.Tokens{}, exception.ErrInternal.Wrap(fmt.Errorf("rotate refresh token: %w", err))
+	}
+	return s.tokenResponse(userID, refreshToken)
+}
+
+// Logout revokes the refresh token. Unknown or already revoked tokens are not an error.
+func (s *AuthService) Logout(ctx context.Context, req dto.LogoutRequest) error {
+	if err := s.refreshTokens.RevokeRefreshToken(ctx, hashRefreshToken(req.RefreshToken)); err != nil {
+		return exception.ErrInternal.Wrap(fmt.Errorf("revoke refresh token: %w", err))
+	}
+	return nil
+}
+
+func (s *AuthService) tokenResponse(userID uuid.UUID, refreshToken string) (model.Tokens, error) {
+	accessToken, err := s.tokens.Issue(userID.String())
+	if err != nil {
+		return model.Tokens{}, exception.ErrInternal.Wrap(err)
+	}
+	return model.Tokens{
+		AccessToken:  accessToken,
+		RefreshToken: refreshToken,
+		TokenType:    tokenType,
+		ExpiresIn:    int(s.accessTokenTTL.Seconds()),
+	}, nil
+}
+
+func normalizeEmail(email string) string {
+	return strings.ToLower(strings.TrimSpace(email))
+}

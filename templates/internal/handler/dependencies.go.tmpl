@@ -1,0 +1,35 @@
+package handler
+
+//go:generate go tool mockgen -source=dependencies.go -destination=mock/mock_dependencies.go -package=mock
+
+import (
+	"context"
+
+	"github.com/google/uuid"
+
+	"{{.Module}}/internal/dto"
+	"{{.Module}}/internal/model"
+)
+
+// AuthService is the auth business logic the handlers call. Satisfied by *service.AuthService.
+type AuthService interface {
+	Register(ctx context.Context, req dto.RegisterRequest) (model.User, error)
+	Login(ctx context.Context, req dto.LoginRequest) (model.Tokens, error)
+	Refresh(ctx context.Context, req dto.RefreshRequest) (model.Tokens, error)
+	Logout(ctx context.Context, req dto.LogoutRequest) error
+}
+
+// UserService loads users. Satisfied by *service.UserService.
+type UserService interface {
+	GetByID(ctx context.Context, id uuid.UUID) (model.User, error)
+}
+
+// Validator validates decoded requests. Satisfied by *validation.Validator.
+type Validator interface {
+	Struct(s any) error
+}
+
+// DatabasePinger checks database connectivity. Satisfied by *pgxpool.Pool.
+type DatabasePinger interface {
+	Ping(ctx context.Context) error
+}

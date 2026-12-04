@@ -1,0 +1,122 @@
+# {{.Name}}
+
+Go REST API built on the standard library router (`net/http`, Go 1.22+ patterns),
+PostgreSQL via pgx/v5 + sqlc + goose, JWT access tokens with rotating refresh tokens,
+`log/slog`, go-playground/validator and Swagger.
+
+## Quick start
+
+```sh
+cp .env.example .env               # set a real JWT_SECRET: openssl rand -base64 48
+docker compose up -d --build       # postgres + api, migrations run on startup
+curl localhost:8080/healthz
+```
+
+Swagger UI: http://localhost:8080/swagger/index.html (disabled when `APP_ENV=production`).
+
+Run the API on the host instead: `docker compose up -d postgres && make run`
+(`make` exports `.env` to every recipe).
+
+## Requirements
+
+- Go (version in `go.mod`) and Docker
+- [sqlc](https://sqlc.dev) for `make sqlc`
+- [goose](https://github.com/pressly/goose) CLI for `make migrate-*` (the app itself embeds goose)
+- swag and mockgen need no install: they are `tool` dependencies in `go.mod`, run with `go tool`
+
+## Configuration
+
+| Variable | Default | Notes |
+|---|---|---|
+| `DATABASE_URL` | (required) | docker compose builds its own from `POSTGRES_*` |
+| `JWT_SECRET` | (required) | at least 32 bytes |
+| `PORT` | `8080` | |
+| `APP_ENV` | `development` | `production` disables Swagger UI |
+| `JWT_ISSUER` | `{{.Name}}` | checked on every access token |
+| `ACCESS_TOKEN_TTL` | `15m` | Go duration |
+| `REFRESH_TOKEN_TTL` | `168h` | Go duration |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `{{.Name}}` | used by docker compose |
+
+## Layout
+
+```
+cmd/api/              entrypoint: load config, build server, graceful shutdown
+db/                   migrations/ (goose), queries/ (sqlc), embedded migration runner
+docs/                 generated Swagger spec (make swagger)
+internal/
+  server/             config, dependency wiring, route registration
+  handler/            decode + validate request, call service, write response
+  service/            business logic
+  repository/         sqlc output + hand-written transactional methods
+  dto/                request shapes
+  model/              response shapes and the JSON envelope
+  httpx/              JSON body decoding, query parsing, response writing
+  validation/         validator setup and per-field error messages
+  exception/          application errors mapped to HTTP status
+  middleware/         auth, logging, recover, request id
+pkg/
+  jwt/                sign and verify HS256 access tokens
+  bcrypt/             hash and compare passwords
+  postgres/           create and ping a pgxpool
+```
+
+Request flow: `server` → `middleware` → `handler` → `service` → `repository`.
+
+## API
+
+| Method | Path | Body | Auth | Success |
+|---|---|---|---|---|
+| GET | `/healthz` | | | 200, 503 when the DB is down |
+| POST | `/auth/register` | `{email, password}` | | 201 user |
+| POST | `/auth/login` | `{email, password}` | | 200 tokens |
+| POST | `/auth/refresh` | `{refresh_token}` | | 200 new tokens |
+| POST | `/auth/logout` | `{refresh_token}` | | 204 |
+| GET | `/me` | | `Authorization: Bearer <access_token>` | 200 user |
+
+Every JSON response uses one envelope:
+
+```json
+{"success": true, "data": {"id": "…", "email": "alice@example.com", "created_at": "…"}}
+{"success": false, "error": {"code": "VALIDATION_FAILED", "message": "validation failed",
+                             "details": {"email": "must be a valid email address"}}}
+```
+
+Auth design:
+
+- Access tokens are HS256 JWTs; verification pins the algorithm, issuer and expiry.
+- Refresh tokens are opaque random strings; only their SHA-256 hash is stored.
+- `/auth/refresh` revokes the submitted token and stores a new one in one transaction
+  (`SELECT … FOR UPDATE`), so a refresh token works exactly once.
+- Login with an unknown email still runs a bcrypt comparison, so response time does
+  not reveal which emails are registered.
+
+Try it:
+
+```sh
+curl -s localhost:8080/auth/register -d '{"email":"alice@example.com","password":"s3cretpass"}'
+curl -s localhost:8080/auth/login    -d '{"email":"alice@example.com","password":"s3cretpass"}'
+curl -s localhost:8080/me -H "Authorization: Bearer $ACCESS_TOKEN"
+curl -s localhost:8080/auth/refresh  -d "{\"refresh_token\":\"$REFRESH_TOKEN\"}"
+curl -s localhost:8080/auth/logout   -d "{\"refresh_token\":\"$REFRESH_TOKEN\"}"
+```
+
+## Development
+
+| Command | Does |
+|---|---|
+| `make run` | run the API on the host |
+| `make test` | `go test -race ./...` |
+| `make cover` | tests with a coverage summary |
+| `make vet` | `go vet ./...` |
+| `make generate` | `sqlc` + `mock` + `swagger` |
+| `make sqlc` | regenerate `internal/repository` from `db/` |
+| `make mock` | regenerate gomock mocks (`go generate ./...`) |
+| `make swagger` | regenerate `docs/` from handler annotations |
+| `make up` / `make down` / `make logs` | docker compose |
+| `make migrate-create name=add_x` | new goose migration in `db/migrations` |
+| `make migrate-up` / `migrate-down` / `migrate-status` | goose CLI against `DATABASE_URL` |
+
+Migrations are embedded in the binary and applied on startup, so `migrate-up` is only
+needed for working on the schema without running the API.
+
+See [AGENTS.md](AGENTS.md) for the architecture rules and the steps to add an endpoint.

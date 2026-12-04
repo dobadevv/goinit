@@ -1,0 +1,40 @@
+package middleware
+
+import (
+	"net/http"
+	"strings"
+
+	"github.com/google/uuid"
+
+	"{{.Module}}/internal/exception"
+	"{{.Module}}/internal/httpx"
+)
+
+const bearerPrefix = "Bearer "
+
+// Authenticate rejects requests without a valid Bearer access token and stores
+// the token's user ID in the request context.
+func Authenticate(verifier TokenVerifier) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			token, ok := strings.CutPrefix(r.Header.Get("Authorization"), bearerPrefix)
+			if !ok || token == "" {
+				httpx.WriteError(w, r, exception.ErrUnauthorized)
+				return
+			}
+
+			subject, err := verifier.Verify(token)
+			if err != nil {
+				httpx.WriteError(w, r, exception.ErrUnauthorized)
+				return
+			}
+			userID, err := uuid.Parse(subject)
+			if err != nil {
+				httpx.WriteError(w, r, exception.ErrUnauthorized)
+				return
+			}
+
+			next.ServeHTTP(w, r.WithContext(ContextWithUserID(r.Context(), userID)))
+		})
+	}
+}

@@ -1,0 +1,81 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"{{.Module}}/db"
+	"{{.Module}}/internal/handler"
+	"{{.Module}}/internal/middleware"
+	"{{.Module}}/internal/repository"
+	"{{.Module}}/internal/service"
+	"{{.Module}}/internal/validation"
+	"{{.Module}}/pkg/bcrypt"
+	"{{.Module}}/pkg/jwt"
+	"{{.Module}}/pkg/postgres"
+)
+
+type Deps struct {
+	Config Config
+	Logger *slog.Logger
+}
+
+// Server owns every long-lived dependency and the HTTP handler built on top of them.
+type Server struct {
+	pool    *pgxpool.Pool
+	handler http.Handler
+}
+
+// New connects to the database, applies migrations and wires the HTTP handler.
+// The caller must Close the returned Server.
+func New(ctx context.Context, d Deps) (*Server, error) {
+	pool, err := postgres.NewPool(ctx, d.Config.DatabaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("connect database: %w", err)
+	}
+	if err := db.Migrate(ctx, pool); err != nil {
+		pool.Close()
+		return nil, err
+	}
+
+	store := repository.NewStore(repository.StoreDeps{Pool: pool})
+	tokens := jwt.NewManager(jwt.ManagerDeps{
+		Secret: []byte(d.Config.JWTSecret),
+		Issuer: d.Config.JWTIssuer,
+		TTL:    d.Config.AccessTokenTTL,
+	})
+	validator := validation.New()
+
+	authService := service.NewAuthService(service.AuthServiceDeps{
+		Users:           store,
+		RefreshTokens:   store,
+		Tokens:          tokens,
+		Hasher:          bcrypt.NewHasher(bcrypt.HasherDeps{Cost: bcrypt.DefaultCost}),
+		AccessTokenTTL:  d.Config.AccessTokenTTL,
+		RefreshTokenTTL: d.Config.RefreshTokenTTL,
+	})
+	userService := service.NewUserService(service.UserServiceDeps{Users: store})
+
+	mux := http.NewServeMux()
+	registerRoutes(mux, routes{
+		auth:         handler.NewAuthHandler(handler.AuthHandlerDeps{Service: authService, Validator: validator}),
+		user:         handler.NewUserHandler(handler.UserHandlerDeps{Service: userService}),
+		health:       handler.NewHealthHandler(handler.HealthHandlerDeps{Database: pool}),
+		authenticate: middleware.Authenticate(tokens),
+		swaggerUI:    d.Config.AppEnv != AppEnvProduction,
+	})
+
+	h := middleware.Recover(d.Logger)(mux)
+	h = middleware.Logging(d.Logger)(h)
+	h = middleware.RequestID(h)
+
+	return &Server{pool: pool, handler: h}, nil
+}
+
+func (s *Server) Handler() http.Handler { return s.handler }
+
+func (s *Server) Close() { s.pool.Close() }

@@ -1,0 +1,59 @@
+// Package jwt signs and verifies HS256 access tokens.
+package jwt
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	gojwt "github.com/golang-jwt/jwt/v5"
+)
+
+var ErrInvalidToken = errors.New("invalid token")
+
+type ManagerDeps struct {
+	Secret []byte
+	Issuer string
+	TTL    time.Duration
+}
+
+type Manager struct {
+	secret []byte
+	issuer string
+	ttl    time.Duration
+}
+
+func NewManager(d ManagerDeps) *Manager {
+	return &Manager{secret: d.Secret, issuer: d.Issuer, ttl: d.TTL}
+}
+
+// Issue signs a token for subject that expires after the configured TTL.
+func (m *Manager) Issue(subject string) (string, error) {
+	now := time.Now()
+	claims := gojwt.RegisteredClaims{
+		Subject:   subject,
+		Issuer:    m.issuer,
+		IssuedAt:  gojwt.NewNumericDate(now),
+		ExpiresAt: gojwt.NewNumericDate(now.Add(m.ttl)),
+	}
+	token, err := gojwt.NewWithClaims(gojwt.SigningMethodHS256, claims).SignedString(m.secret)
+	if err != nil {
+		return "", fmt.Errorf("sign token: %w", err)
+	}
+	return token, nil
+}
+
+// Verify checks signature, algorithm, issuer and expiry, and returns the subject.
+func (m *Manager) Verify(token string) (string, error) {
+	var claims gojwt.RegisteredClaims
+	_, err := gojwt.ParseWithClaims(token, &claims,
+		func(*gojwt.Token) (any, error) { return m.secret, nil },
+		gojwt.WithValidMethods([]string{gojwt.SigningMethodHS256.Alg()}),
+		gojwt.WithIssuer(m.issuer),
+		gojwt.WithExpirationRequired(),
+	)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrInvalidToken, err)
+	}
+	return claims.Subject, nil
+}

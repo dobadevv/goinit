@@ -1,0 +1,59 @@
+package httpx
+
+import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+
+	"{{.Module}}/internal/exception"
+)
+
+func TestWriteSuccess(t *testing.T) {
+	t.Parallel()
+	rec := httptest.NewRecorder()
+
+	WriteSuccess(rec, http.StatusCreated, map[string]string{"id": "1"})
+
+	assert.Equal(t, http.StatusCreated, rec.Code)
+	assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+	assert.JSONEq(t, `{"success":true,"data":{"id":"1"}}`, rec.Body.String())
+}
+
+func TestWriteError(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantBody   string
+	}{
+		{
+			name:       "exception keeps its status, code and details",
+			err:        exception.ErrValidation.WithDetails(map[string]string{"email": "is required"}),
+			wantStatus: http.StatusBadRequest,
+			wantBody:   `{"success":false,"error":{"code":"VALIDATION_FAILED","message":"validation failed","details":{"email":"is required"}}}`,
+		},
+		{
+			name:       "unknown error is a 500 that hides the cause",
+			err:        errors.New("connection refused to 10.0.0.5"),
+			wantStatus: http.StatusInternalServerError,
+			wantBody:   `{"success":false,"error":{"code":"INTERNAL_ERROR","message":"internal server error"}}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			rec := httptest.NewRecorder()
+
+			WriteError(rec, httptest.NewRequest(http.MethodGet, "/", nil), tt.err)
+
+			assert.Equal(t, tt.wantStatus, rec.Code)
+			assert.JSONEq(t, tt.wantBody, rec.Body.String())
+		})
+	}
+}

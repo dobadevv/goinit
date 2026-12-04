@@ -1,0 +1,71 @@
+package handler
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"go.uber.org/mock/gomock"
+
+	"{{.Module}}/internal/exception"
+	"{{.Module}}/internal/handler/mock"
+	"{{.Module}}/internal/middleware"
+	"{{.Module}}/internal/model"
+)
+
+func TestUserHandler_Me(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		authenticated bool
+		setup         func(s *mock.MockUserService)
+		wantStatus    int
+		wantBody      string
+	}{
+		{
+			name:          "returns the authenticated user",
+			authenticated: true,
+			setup: func(s *mock.MockUserService) {
+				s.EXPECT().GetByID(gomock.Any(), testUser.ID).Return(testUser, nil)
+			},
+			wantStatus: http.StatusOK,
+			wantBody:   userJSON,
+		},
+		{
+			name:       "missing user id in context is unauthorized",
+			wantStatus: http.StatusUnauthorized,
+			wantBody:   `{"success":false,"error":{"code":"UNAUTHORIZED","message":"unauthorized"}}`,
+		},
+		{
+			name:          "deleted user is not found",
+			authenticated: true,
+			setup: func(s *mock.MockUserService) {
+				s.EXPECT().GetByID(gomock.Any(), testUser.ID).Return(model.User{}, exception.ErrUserNotFound)
+			},
+			wantStatus: http.StatusNotFound,
+			wantBody:   `{"success":false,"error":{"code":"USER_NOT_FOUND","message":"user not found"}}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			service := mock.NewMockUserService(gomock.NewController(t))
+			if tt.setup != nil {
+				tt.setup(service)
+			}
+			req := httptest.NewRequest(http.MethodGet, "/me", nil)
+			if tt.authenticated {
+				req = req.WithContext(middleware.ContextWithUserID(req.Context(), testUser.ID))
+			}
+			rec := httptest.NewRecorder()
+
+			NewUserHandler(UserHandlerDeps{Service: service}).Me(rec, req)
+
+			assert.Equal(t, tt.wantStatus, rec.Code)
+			assert.JSONEq(t, tt.wantBody, rec.Body.String())
+		})
+	}
+}

@@ -1,0 +1,51 @@
+package httpx
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"{{.Module}}/internal/exception"
+)
+
+const maxRequestBodyBytes = 1 << 20
+
+// DecodeJSON decodes exactly one JSON object from the request body into dst,
+// rejecting unknown fields and bodies over 1 MiB.
+func DecodeJSON(r *http.Request, dst any) error {
+	decoder := json.NewDecoder(http.MaxBytesReader(nil, r.Body, maxRequestBodyBytes))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dst); err != nil {
+		return exception.ErrInvalidRequestBody
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return exception.ErrInvalidRequestBody
+	}
+	return nil
+}
+
+// QueryString returns the trimmed query parameter key, or fallback when it is absent or blank.
+func QueryString(r *http.Request, key, fallback string) string {
+	if v := strings.TrimSpace(r.URL.Query().Get(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+// QueryInt parses the query parameter key as an integer, returning fallback when
+// it is absent and exception.ErrInvalidQuery when it is not a number.
+func QueryInt(r *http.Request, key string, fallback int) (int, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, exception.ErrInvalidQuery.WithDetails(map[string]string{key: fmt.Sprintf("must be an integer, got %q", raw)})
+	}
+	return v, nil
+}

@@ -1,0 +1,120 @@
+package handler
+
+import (
+	"net/http"
+
+	"{{.Module}}/internal/dto"
+	"{{.Module}}/internal/httpx"
+)
+
+type AuthHandlerDeps struct {
+	Service   AuthService
+	Validator Validator
+}
+
+type AuthHandler struct {
+	service   AuthService
+	validator Validator
+}
+
+func NewAuthHandler(d AuthHandlerDeps) *AuthHandler {
+	return &AuthHandler{service: d.Service, validator: d.Validator}
+}
+
+// Register godoc
+//
+//	@Summary	Register a new user
+//	@Tags		auth
+//	@Accept		json
+//	@Produce	json
+//	@Param		body	body		dto.RegisterRequest	true	"Credentials"
+//	@Success	201		{object}	model.Response{data=model.User}
+//	@Failure	400		{object}	model.Response
+//	@Failure	409		{object}	model.Response
+//	@Router		/auth/register [post]
+func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
+	var req dto.RegisterRequest
+	if err := decodeAndValidate(r, h.validator, &req); err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	user, err := h.service.Register(r.Context(), req)
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	httpx.WriteSuccess(w, http.StatusCreated, user)
+}
+
+// Login godoc
+//
+//	@Summary	Log in and receive an access and refresh token
+//	@Tags		auth
+//	@Accept		json
+//	@Produce	json
+//	@Param		body	body		dto.LoginRequest	true	"Credentials"
+//	@Success	200		{object}	model.Response{data=model.Tokens}
+//	@Failure	400		{object}	model.Response
+//	@Failure	401		{object}	model.Response
+//	@Router		/auth/login [post]
+func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
+	var req dto.LoginRequest
+	if err := decodeAndValidate(r, h.validator, &req); err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	tokens, err := h.service.Login(r.Context(), req)
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	httpx.WriteSuccess(w, http.StatusOK, tokens)
+}
+
+// Refresh godoc
+//
+//	@Summary		Exchange a refresh token for a new token pair
+//	@Description	The submitted refresh token is revoked and cannot be used again.
+//	@Tags			auth
+//	@Accept			json
+//	@Produce		json
+//	@Param			body	body		dto.RefreshRequest	true	"Refresh token"
+//	@Success		200		{object}	model.Response{data=model.Tokens}
+//	@Failure		400		{object}	model.Response
+//	@Failure		401		{object}	model.Response
+//	@Router			/auth/refresh [post]
+func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
+	var req dto.RefreshRequest
+	if err := decodeAndValidate(r, h.validator, &req); err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	tokens, err := h.service.Refresh(r.Context(), req)
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	httpx.WriteSuccess(w, http.StatusOK, tokens)
+}
+
+// Logout godoc
+//
+//	@Summary	Revoke a refresh token
+//	@Tags		auth
+//	@Accept		json
+//	@Param		body	body	dto.LogoutRequest	true	"Refresh token"
+//	@Success	204
+//	@Failure	400	{object}	model.Response
+//	@Router		/auth/logout [post]
+func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
+	var req dto.LogoutRequest
+	if err := decodeAndValidate(r, h.validator, &req); err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	if err := h.service.Logout(r.Context(), req); err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

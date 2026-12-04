@@ -1,0 +1,17 @@
+package exception
+
+import "net/http"
+
+var (
+	ErrInternal           = &Exception{Code: "INTERNAL_ERROR", Status: http.StatusInternalServerError, Message: "internal server error"}
+	ErrInvalidRequestBody = &Exception{Code: "INVALID_REQUEST_BODY", Status: http.StatusBadRequest, Message: "invalid request body"}
+	ErrValidation         = &Exception{Code: "VALIDATION_FAILED", Status: http.StatusBadRequest, Message: "validation failed"}
+	ErrInvalidQuery       = &Exception{Code: "INVALID_QUERY", Status: http.StatusBadRequest, Message: "invalid query parameter"}
+	ErrUnauthorized       = &Exception{Code: "UNAUTHORIZED", Status: http.StatusUnauthorized, Message: "unauthorized"}
+	ErrServiceUnavailable = &Exception{Code: "SERVICE_UNAVAILABLE", Status: http.StatusServiceUnavailable, Message: "service unavailable"}
+
+	ErrInvalidCredentials  = &Exception{Code: "INVALID_CREDENTIALS", Status: http.StatusUnauthorized, Message: "invalid email or password"}
+	ErrInvalidRefreshToken = &Exception{Code: "INVALID_REFRESH_TOKEN", Status: http.StatusUnauthorized, Message: "invalid refresh token"}
+	ErrEmailTaken          = &Exception{Code: "EMAIL_TAKEN", Status: http.StatusConflict, Message: "email already registered"}
+	ErrUserNotFound        = &Exception{Code: "USER_NOT_FOUND", Status: http.StatusNotFound, Message: "user not found"}
+)

@@ -1,0 +1,73 @@
+package jwt
+
+import (
+	"testing"
+	"time"
+
+	gojwt "github.com/golang-jwt/jwt/v5"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+var testSecret = []byte("0123456789abcdef0123456789abcdef")
+
+func newTestManager(ttl time.Duration) *Manager {
+	return NewManager(ManagerDeps{Secret: testSecret, Issuer: "test", TTL: ttl})
+}
+
+func TestManager_IssueThenVerify_ReturnsSubject(t *testing.T) {
+	t.Parallel()
+	m := newTestManager(time.Minute)
+
+	token, err := m.Issue("user-1")
+	require.NoError(t, err)
+
+	subject, err := m.Verify(token)
+	require.NoError(t, err)
+	assert.Equal(t, "user-1", subject)
+}
+
+func TestManager_Verify_RejectsInvalidTokens(t *testing.T) {
+	t.Parallel()
+
+	sign := func(method gojwt.SigningMethod, key any, claims gojwt.RegisteredClaims) string {
+		t.Helper()
+		token, err := gojwt.NewWithClaims(method, claims).SignedString(key)
+		require.NoError(t, err)
+		return token
+	}
+	valid := gojwt.RegisteredClaims{
+		Subject:   "user-1",
+		Issuer:    "test",
+		ExpiresAt: gojwt.NewNumericDate(time.Now().Add(time.Minute)),
+	}
+	withIssuer := valid
+	withIssuer.Issuer = "someone-else"
+	withoutExpiry := valid
+	withoutExpiry.ExpiresAt = nil
+	expired, err := newTestManager(-time.Minute).Issue("user-1")
+	require.NoError(t, err)
+
+	tests := []struct {
+		name  string
+		token string
+	}{
+		{name: "expired token", token: expired},
+		{name: "unsigned alg none token", token: sign(gojwt.SigningMethodNone, gojwt.UnsafeAllowNoneSignatureType, valid)},
+		{name: "token signed with another HMAC algorithm", token: sign(gojwt.SigningMethodHS512, testSecret, valid)},
+		{name: "token signed with another secret", token: sign(gojwt.SigningMethodHS256, []byte("another-secret-another-secret-xx"), valid)},
+		{name: "token from another issuer", token: sign(gojwt.SigningMethodHS256, testSecret, withIssuer)},
+		{name: "token without expiry", token: sign(gojwt.SigningMethodHS256, testSecret, withoutExpiry)},
+		{name: "garbage", token: "not-a-jwt"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := newTestManager(time.Minute).Verify(tt.token)
+
+			require.ErrorIs(t, err, ErrInvalidToken)
+		})
+	}
+}

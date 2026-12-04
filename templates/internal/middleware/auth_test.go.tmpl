@@ -1,0 +1,72 @@
+package middleware
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"go.uber.org/mock/gomock"
+
+	"{{.Module}}/internal/middleware/mock"
+)
+
+func TestAuthenticate(t *testing.T) {
+	t.Parallel()
+	userID := uuid.New()
+
+	tests := []struct {
+		name          string
+		authorization string
+		// setup is nil when the header is rejected before the verifier is called.
+		setup      func(v *mock.MockTokenVerifier)
+		wantStatus int
+	}{
+		{
+			name:          "valid bearer token passes with user id",
+			authorization: "Bearer good",
+			setup:         func(v *mock.MockTokenVerifier) { v.EXPECT().Verify("good").Return(userID.String(), nil) },
+			wantStatus:    http.StatusOK,
+		},
+		{name: "missing header is unauthorized", authorization: "", wantStatus: http.StatusUnauthorized},
+		{name: "non bearer scheme is unauthorized", authorization: "Basic good", wantStatus: http.StatusUnauthorized},
+		{name: "empty bearer token is unauthorized", authorization: "Bearer ", wantStatus: http.StatusUnauthorized},
+		{
+			name:          "invalid token is unauthorized",
+			authorization: "Bearer bad",
+			setup:         func(v *mock.MockTokenVerifier) { v.EXPECT().Verify("bad").Return("", assert.AnError) },
+			wantStatus:    http.StatusUnauthorized,
+		},
+		{
+			name:          "non uuid subject is unauthorized",
+			authorization: "Bearer admin-token",
+			setup:         func(v *mock.MockTokenVerifier) { v.EXPECT().Verify("admin-token").Return("admin", nil) },
+			wantStatus:    http.StatusUnauthorized,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			verifier := mock.NewMockTokenVerifier(gomock.NewController(t))
+			if tt.setup != nil {
+				tt.setup(verifier)
+			}
+			var gotUserID uuid.UUID
+			next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotUserID, _ = UserIDFromContext(r.Context())
+			})
+			req := httptest.NewRequest(http.MethodGet, "/me", nil)
+			req.Header.Set("Authorization", tt.authorization)
+			rec := httptest.NewRecorder()
+
+			Authenticate(verifier)(next).ServeHTTP(rec, req)
+
+			assert.Equal(t, tt.wantStatus, rec.Code)
+			if tt.wantStatus == http.StatusOK {
+				assert.Equal(t, userID, gotUserID)
+			}
+		})
+	}
+}

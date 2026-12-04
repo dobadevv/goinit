@@ -1,0 +1,15 @@
+package handler
+
+import (
+	"net/http"
+
+	"{{.Module}}/internal/httpx"
+)
+
+// decodeAndValidate decodes the JSON body into dst and validates it.
+func decodeAndValidate(r *http.Request, v Validator, dst any) error {
+	if err := httpx.DecodeJSON(r, dst); err != nil {
+		return err
+	}
+	return v.Struct(dst)
+}

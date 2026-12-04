@@ -1,0 +1,62 @@
+package validation
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"{{.Module}}/internal/exception"
+)
+
+type sampleRequest struct {
+	Email    string `json:"email" validate:"required,email"`
+	Password string `json:"password" validate:"required,min=8,max=10"`
+	Nickname string `validate:"required"`
+	Ignored  string `json:"-"`
+}
+
+func TestValidator_Struct(t *testing.T) {
+	t.Parallel()
+	v := New()
+
+	tests := []struct {
+		name        string
+		input       sampleRequest
+		wantDetails map[string]string
+	}{
+		{
+			name:  "valid struct passes",
+			input: sampleRequest{Email: "a@b.co", Password: "12345678", Nickname: "a"},
+		},
+		{
+			name:  "failures are keyed by json name with readable messages",
+			input: sampleRequest{Email: "nope", Password: "short"},
+			wantDetails: map[string]string{
+				"email":    "must be a valid email address",
+				"password": "must be at least 8 characters",
+				"Nickname": "is required",
+			},
+		},
+		{
+			name:        "max length is reported",
+			input:       sampleRequest{Email: "a@b.co", Password: "12345678901", Nickname: "a"},
+			wantDetails: map[string]string{"password": "must be at most 10 characters"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := v.Struct(tt.input)
+
+			if tt.wantDetails == nil {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, exception.ErrValidation)
+			assert.Equal(t, tt.wantDetails, exception.From(err).Details)
+		})
+	}
+}

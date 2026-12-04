@@ -1,0 +1,44 @@
+package exception
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+func TestFrom(t *testing.T) {
+	t.Parallel()
+	cause := errors.New("db down")
+
+	tests := []struct {
+		name      string
+		err       error
+		wantIs    error
+		wantCause bool
+	}{
+		{name: "exception is returned as is", err: ErrEmailTaken, wantIs: ErrEmailTaken},
+		{name: "wrapped exception keeps its code and cause", err: ErrInvalidCredentials.Wrap(cause), wantIs: ErrInvalidCredentials, wantCause: true},
+		{name: "unknown error becomes internal with cause", err: cause, wantIs: ErrInternal, wantCause: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := From(tt.err)
+
+			assert.ErrorIs(t, got, tt.wantIs)
+			assert.Equal(t, tt.wantCause, errors.Is(got, cause))
+		})
+	}
+}
+
+func TestWithDetails_DoesNotMutateSharedValue(t *testing.T) {
+	t.Parallel()
+
+	got := ErrValidation.WithDetails(map[string]string{"email": "is required"})
+
+	assert.ErrorIs(t, got, ErrValidation)
+	assert.Nil(t, ErrValidation.Details)
+}

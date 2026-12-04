@@ -1,0 +1,37 @@
+package middleware
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"runtime/debug"
+
+	"{{.Module}}/internal/exception"
+	"{{.Module}}/internal/httpx"
+)
+
+// Recover turns a handler panic into a 500 response instead of a dropped connection.
+func Recover(logger *slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer func() {
+				recovered := recover()
+				if recovered == nil {
+					return
+				}
+				// net/http uses ErrAbortHandler to abort a response on purpose.
+				if err, ok := recovered.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+					panic(recovered)
+				}
+				logger.ErrorContext(r.Context(), "panic recovered",
+					"panic", fmt.Sprint(recovered),
+					"stack", string(debug.Stack()),
+					"request_id", w.Header().Get(httpx.RequestIDHeader),
+				)
+				httpx.WriteError(w, r, exception.ErrInternal)
+			}()
+			next.ServeHTTP(w, r)
+		})
+	}
+}

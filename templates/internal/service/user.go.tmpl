@@ -1,0 +1,41 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"{{.Module}}/internal/exception"
+	"{{.Module}}/internal/model"
+	"{{.Module}}/internal/repository"
+)
+
+type UserServiceDeps struct {
+	Users UserRepository
+}
+
+type UserService struct {
+	users UserRepository
+}
+
+func NewUserService(d UserServiceDeps) *UserService {
+	return &UserService{users: d.Users}
+}
+
+func (s *UserService) GetByID(ctx context.Context, id uuid.UUID) (model.User, error) {
+	user, err := s.users.GetUserByID(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.User{}, exception.ErrUserNotFound
+	}
+	if err != nil {
+		return model.User{}, exception.ErrInternal.Wrap(fmt.Errorf("get user by id: %w", err))
+	}
+	return toUserResponse(user), nil
+}
+
+func toUserResponse(user repository.User) model.User {
+	return model.User{ID: user.ID, Email: user.Email, CreatedAt: user.CreatedAt}
+}

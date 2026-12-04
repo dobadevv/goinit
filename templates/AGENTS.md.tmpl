@@ -1,0 +1,100 @@
+# AGENTS.md
+
+Guidance for coding agents working in this repository. Read it before changing code.
+
+## Commands
+
+```sh
+make test        # go test -race ./...   (must pass before you finish)
+make vet         # go vet ./...
+make generate    # sqlc + mocks + swagger; run after changing SQL, interfaces or handler annotations
+make up          # docker compose: postgres + api
+```
+
+Verify a change with `go build ./... && make vet && make test`. For changes to SQL,
+wiring or HTTP behaviour, also run the stack (`make up`) and hit the endpoint with curl.
+
+## Architecture
+
+Plain layered design, no Clean Architecture, no domain/usecase layers:
+
+```
+server (wiring) → middleware → handler → service → repository (sqlc)
+```
+
+| Package | Owns | Must not |
+|---|---|---|
+| `cmd/api` | load config, build `server.Server`, graceful shutdown | contain wiring or logic |
+| `internal/server` | config, constructing every real implementation, routes | contain business logic |
+| `internal/handler` | decode, validate, call a service, write the response | import `repository`; hold business rules |
+| `internal/service` | business logic, mapping repository errors to `exception` | write HTTP responses |
+| `internal/repository` | sqlc output + transactional methods on `Store` | contain business rules |
+| `internal/dto` | request structs with `json` and `validate` tags | contain response types |
+| `internal/model` | response structs and the `Response` envelope | contain request types |
+| `internal/httpx` | `DecodeJSON`, `QueryString`, `QueryInt`, `WriteSuccess`, `WriteError` | know about specific endpoints |
+| `internal/exception` | `*Exception` values (code, HTTP status, message) | |
+| `internal/middleware` | auth, logging, recover, request id | import `handler` or `repository` |
+| `pkg/*` | reusable infrastructure (jwt, bcrypt, postgres) | import anything under `internal/` |
+| `db` | goose migrations, sqlc queries, `Migrate` | |
+
+## Dependency rules (mandatory)
+
+- Interfaces are declared by the **caller**, in that package's `dependencies.go`, never next to the implementation.
+  - `handler` declares the service interfaces it calls.
+  - `service` declares repository, token issuer and password hasher interfaces.
+  - `middleware` declares `TokenVerifier`.
+- An interface lists only the methods its caller uses. Add a method when a caller needs it, not before.
+- Each interface gets a `// Satisfied by *pkg.Type.` comment.
+- Constructors are `NewX(XDeps) *X`: one `<Type>Deps` struct parameter holding interfaces, returning the concrete struct.
+- Only `internal/server` constructs real implementations and passes them in.
+- sqlc runs with `emit_interface: false`. There is no `Querier` / `Store` interface.
+- Operations that need a transaction are methods on `*repository.Store` in their own file
+  (e.g. `refresh_token_tx.go`) built on `withTx`. Services call them through their own interface.
+
+## Conventions
+
+- **Errors**: services return `error`. Expected failures are package-level `exception.Err*` values;
+  wrap unexpected ones with `exception.ErrInternal.Wrap(fmt.Errorf("context: %w", err))`.
+  `httpx.WriteError` logs the cause and never sends it to the client. Map `pgx.ErrNoRows`
+  and `repository.IsUniqueViolation` in the service, not the handler.
+- **Responses**: always via `httpx.WriteSuccess` / `httpx.WriteError`; never write JSON by hand.
+- **Validation**: `validate` tags on dto structs; messages live in `internal/validation`. Add a
+  case to `message()` when you use a new tag.
+- **JSON** field names are snake_case; Go fields stay PascalCase.
+- **Logging**: `log/slog` only. `main` sets the default logger.
+- **Routing**: `http.ServeMux` method patterns (`"POST /auth/login"`) in `internal/server/routes.go`.
+  Protected routes are wrapped with `r.authenticate(...)`.
+- **Secrets**: never log passwords, tokens or token hashes. Refresh tokens are stored only as SHA-256.
+
+## Testing
+
+- TDD: write or update the test first; every bug fix gets a regression test.
+- Table-driven tests with a `name` field and `t.Run`; mark unit tests `t.Parallel()`.
+- Mock dependencies with gomock. Mocks are generated into `mock/` next to each `dependencies.go`
+  via `//go:generate`; run `make mock` after changing an interface. Never hand-write mocks.
+- A case that should not reach a dependency registers no `EXPECT()`, so gomock fails on an unexpected call.
+- Assert errors with `require.ErrorIs` against `exception.Err*`, never by message string.
+- `require` for preconditions, `assert` for independent checks.
+- `server/config_test.go` uses `t.Setenv`, so it is not parallel.
+
+## Generated files: do not edit by hand
+
+| Files | Regenerate with | Source of truth |
+|---|---|---|
+| `internal/repository/{db,models,*.sql}.go` | `make sqlc` | `db/migrations`, `db/queries` |
+| `internal/*/mock/*.go` | `make mock` | `dependencies.go` files |
+| `docs/*` | `make swagger` | swag annotations on handlers and `cmd/api/main.go` |
+
+## Adding an endpoint
+
+1. **Schema**: `make migrate-create name=...`, write `-- +goose Up` / `-- +goose Down`.
+2. **Queries**: add them to `db/queries/*.sql`, then `make sqlc`.
+3. **dto / model**: request struct with `validate` tags in `internal/dto`; response struct in `internal/model`.
+4. **Service**: declare or extend the repository interface in `service/dependencies.go`, write a
+   failing gomock test, then implement. Return `exception.Err*` for expected failures.
+5. **Handler**: declare or extend the service interface in `handler/dependencies.go`, write a
+   failing test (status + JSON body), then implement with `decodeAndValidate` and `httpx`.
+   Add swag annotations.
+6. **Wire**: construct the service and handler in `internal/server/server.go`, register the route
+   in `routes.go`.
+7. `make generate && make vet && make test`, then `make up` and check the endpoint with curl.

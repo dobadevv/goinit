@@ -1,0 +1,50 @@
+package handler
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"go.uber.org/mock/gomock"
+
+	"{{.Module}}/internal/handler/mock"
+)
+
+func TestHealthHandler_Check(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		pingErr    error
+		wantStatus int
+		wantBody   string
+	}{
+		{
+			name:       "reachable database is healthy",
+			wantStatus: http.StatusOK,
+			wantBody:   `{"success":true,"data":{"status":"ok"}}`,
+		},
+		{
+			name:       "unreachable database is unavailable",
+			pingErr:    assert.AnError,
+			wantStatus: http.StatusServiceUnavailable,
+			wantBody:   `{"success":false,"error":{"code":"SERVICE_UNAVAILABLE","message":"service unavailable"}}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			database := mock.NewMockDatabasePinger(gomock.NewController(t))
+			database.EXPECT().Ping(gomock.Any()).Return(tt.pingErr)
+			rec := httptest.NewRecorder()
+
+			NewHealthHandler(HealthHandlerDeps{Database: database}).
+				Check(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+
+			assert.Equal(t, tt.wantStatus, rec.Code)
+			assert.JSONEq(t, tt.wantBody, rec.Body.String())
+		})
+	}
+}

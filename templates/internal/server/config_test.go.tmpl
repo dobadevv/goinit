@@ -1,0 +1,78 @@
+package server
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const validSecret = "0123456789abcdef0123456789abcdef"
+
+// Not parallel: t.Setenv mutates the process environment.
+func TestLoadConfig(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     map[string]string
+		want    Config
+		wantErr error
+	}{
+		{
+			name: "defaults apply when only required vars are set",
+			env:  map[string]string{"DATABASE_URL": "postgres://db", "JWT_SECRET": validSecret},
+			want: Config{
+				Port: "8080", AppEnv: "development", DatabaseURL: "postgres://db", JWTSecret: validSecret,
+				JWTIssuer: "{{.Name}}", AccessTokenTTL: 15 * time.Minute, RefreshTokenTTL: 168 * time.Hour,
+			},
+		},
+		{
+			name: "explicit values override defaults",
+			env: map[string]string{
+				"DATABASE_URL": "postgres://db", "JWT_SECRET": validSecret, "PORT": "9000", "APP_ENV": "production",
+				"JWT_ISSUER": "issuer", "ACCESS_TOKEN_TTL": "5m", "REFRESH_TOKEN_TTL": "24h",
+			},
+			want: Config{
+				Port: "9000", AppEnv: "production", DatabaseURL: "postgres://db", JWTSecret: validSecret,
+				JWTIssuer: "issuer", AccessTokenTTL: 5 * time.Minute, RefreshTokenTTL: 24 * time.Hour,
+			},
+		},
+		{
+			name:    "missing database url is rejected",
+			env:     map[string]string{"JWT_SECRET": validSecret},
+			wantErr: ErrMissingEnv,
+		},
+		{
+			name:    "short jwt secret is rejected",
+			env:     map[string]string{"DATABASE_URL": "postgres://db", "JWT_SECRET": "too-short"},
+			wantErr: ErrWeakJWTSecret,
+		},
+		{
+			name:    "unparsable ttl is rejected",
+			env:     map[string]string{"DATABASE_URL": "postgres://db", "JWT_SECRET": validSecret, "ACCESS_TOKEN_TTL": "soon"},
+			wantErr: ErrInvalidEnvTime,
+		},
+		{
+			name:    "non positive ttl is rejected",
+			env:     map[string]string{"DATABASE_URL": "postgres://db", "JWT_SECRET": validSecret, "REFRESH_TOKEN_TTL": "-1h"},
+			wantErr: ErrInvalidEnvTime,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, key := range []string{"PORT", "APP_ENV", "DATABASE_URL", "JWT_SECRET", "JWT_ISSUER", "ACCESS_TOKEN_TTL", "REFRESH_TOKEN_TTL"} {
+				t.Setenv(key, tt.env[key])
+			}
+
+			got, err := LoadConfig()
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}

@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Exercises the full auth flow against a running API. Usage: scripts/smoke.sh [base_url]
+set -euo pipefail
+
+BASE_URL="${1:-http://localhost:8080}"
+EMAIL="smoke-$(date +%s)-$RANDOM@example.com"
+PASSWORD="s3cretpass"
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+# request METHOD PATH [BODY] [TOKEN] -> sets STATUS and BODY
+request() {
+  local method=$1 path=$2 body=${3:-} token=${4:-}
+  local args=(-s -o /tmp/smoke_body.$$ -w '%{http_code}' -X "$method" "$BASE_URL$path" -H 'Content-Type: application/json')
+  [[ -n $body ]] && args+=(-d "$body")
+  [[ -n $token ]] && args+=(-H "Authorization: Bearer $token")
+  STATUS=$(curl "${args[@]}")
+  BODY=$(cat /tmp/smoke_body.$$)
+  rm -f /tmp/smoke_body.$$
+}
+
+expect() {
+  local want=$1 step=$2
+  [[ $STATUS == "$want" ]] || fail "$step: want $want, got $STATUS: $BODY"
+  echo "ok   $step ($STATUS)"
+}
+
+request GET /healthz;                                                        expect 200 "health check"
+request POST /auth/register "{\"email\":\"$EMAIL\",\"password\":\"$PASSWORD\"}"; expect 201 "register"
+request POST /auth/register "{\"email\":\"$EMAIL\",\"password\":\"$PASSWORD\"}"; expect 409 "register duplicate email"
+request POST /auth/register '{"email":"bad","password":"x"}';                expect 400 "register invalid input"
+request POST /auth/login "{\"email\":\"$EMAIL\",\"password\":\"wrong-pass\"}";   expect 401 "login wrong password"
+request POST /auth/login "{\"email\":\"$EMAIL\",\"password\":\"$PASSWORD\"}";    expect 200 "login"
+ACCESS=$(jq -r .data.access_token <<<"$BODY")
+REFRESH=$(jq -r .data.refresh_token <<<"$BODY")
+
+request GET /me;                                                             expect 401 "me without token"
+request GET /me "" "not-a-jwt";                                              expect 401 "me with invalid token"
+request GET /me "" "$ACCESS";                                                expect 200 "me"
+[[ $(jq -r .data.email <<<"$BODY") == "$EMAIL" ]] || fail "me returned wrong email: $BODY"
+
+request POST /auth/refresh "{\"refresh_token\":\"$REFRESH\"}";              expect 200 "refresh"
+NEW_ACCESS=$(jq -r .data.access_token <<<"$BODY")
+NEW_REFRESH=$(jq -r .data.refresh_token <<<"$BODY")
+[[ $NEW_REFRESH != "$REFRESH" ]] || fail "refresh token was not rotated"
+
+request POST /auth/refresh "{\"refresh_token\":\"$REFRESH\"}";              expect 401 "reuse rotated refresh token"
+request GET /me "" "$NEW_ACCESS";                                            expect 200 "me with new access token"
+
+request POST /auth/logout "{\"refresh_token\":\"$NEW_REFRESH\"}";           expect 204 "logout"
+request POST /auth/refresh "{\"refresh_token\":\"$NEW_REFRESH\"}";          expect 401 "refresh after logout"
+
+echo "all auth flow checks passed"
